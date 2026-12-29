@@ -2,186 +2,167 @@ import os
 import re
 import math
 import time
-import json
 import unicodedata
-from datetime import datetime
+from datetime import datetime, date
 
 import requests
 from bs4 import BeautifulSoup
+from pypdf import PdfReader
+from io import BytesIO
 from flask import Flask, jsonify, send_from_directory
 
 app = Flask(__name__, static_folder='.')
 API_KEY = os.getenv('API_NINJAS_KEY', '').strip()
 NINJAS_BASE = 'https://api.api-ninjas.com/v1'
-SELAE_URL = 'https://juegos.loteriasyapuestas.es/jugar/la-quiniela/apuesta?access=headercms'
-CACHE_SECONDS = 180
+MUNDO_DEPORTIVO_URL = 'https://www.mundodeportivo.com/servicios/quiniela'
+CACHE_SECONDS = 600
 _cache = {}
 session = requests.Session()
-session.headers.update({
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
-    'Referer': 'https://www.loteriasyapuestas.es/',
-})
+session.headers.update({'User-Agent': 'Mozilla/5.0 (compatible; QuinielaAnalytics/1.1)'})
 
 
-def cache_get(key, ttl=CACHE_SECONDS):
+def cached(key, ttl=CACHE_SECONDS):
     item = _cache.get(key)
     if item and time.time() - item['time'] < ttl:
         return item['data']
     return None
 
 
-def cache_set(key, data):
+def save_cache(key, data):
     _cache[key] = {'time': time.time(), 'data': data}
     return data
 
 
-def normalize(value):
-    value = unicodedata.normalize('NFKD', value or '')
-    value = ''.join(ch for ch in value if not unicodedata.combining(ch))
-    return re.sub(r'[^a-z0-9]+', ' ', value.lower()).strip()
-
-
 def clean_team(value):
-    value = re.sub(r'\s+', ' ', value or '').strip(' .\t-–—|')
-    value = re.sub(r'\s*\([MF]\)\s*$', '', value, flags=re.I)
-    value = re.sub(r'\s+(?:LUN|MAR|MIE|MIÉ|JUE|VIE|SAB|SÁB|DOM)\b.*$', '', value, flags=re.I)
-    value = re.sub(r'\s+\d{1,2}:\d{2}.*$', '', value)
-    return value.strip(' .\t-–—|')
+    value = re.sub(r'\([^)]*\)', '', value)
+    value = re.sub(r'\s+', ' ', value)
+    return value.strip(' .\t-–—')
 
 
-def extract_numbered_matches(text):
-    """Extrae filas numeradas sin inventar ni completar equipos."""
-    found = {}
-    lines = [re.sub(r'\s+', ' ', line).strip() for line in text.replace('\xa0', ' ').splitlines()]
-    for line in lines:
-        if not line:
-            continue
-        # Ejemplos: '1. Aston Villa (M) - Leeds (M)' o '14 Rangers - Celtic'.
-        match = re.match(r'^\s*(\d{1,2})\s*[.)]\s*(.+?)\s+(?:-|–|—)\s+(.+?)\s*$', line)
-        if not match:
-            match = re.match(r'^\s*(\d{1,2})\s+(.+?)\s+(?:-|–|—)\s+(.+?)\s*$', line)
-        if not match:
-            continue
-        number = int(match.group(1))
-        if number < 1 or number > 15 or number in found:
-            continue
-        home, away = clean_team(match.group(2)), clean_team(match.group(3))
-        if len(home) >= 2 and len(away) >= 2:
-            found[number] = {'number': number, 'home': home, 'away': away}
-    return found
+def previous_nonempty(lines, index):
+    j = index - 1
+    while j >= 0 and not lines[j].strip():
+        j -= 1
+    return lines[j].strip() if j >= 0 else ''
 
 
-def extract_from_json_scripts(soup):
-    """Busca filas numeradas en scripts que contengan estado/datos embebidos."""
-    collected = {}
-    for script in soup.find_all('script'):
-        content = script.string or script.get_text() or ''
-        if not content:
-            continue
-        # Texto plano de los scripts y cadenas JSON escapadas.
-        candidates = [content]
-        try:
-            decoded = json.loads(content)
-            candidates.append(json.dumps(decoded, ensure_ascii=False))
-        except Exception:
-            pass
-        for candidate in candidates:
-            for number, item in extract_numbered_matches(candidate).items():
-                collected.setdefault(number, item)
-    return collected
+def parse_mundo_deportivo(html, source_url):
+    """Extrae las 14 casillas 1X2 y los dos equipos del Pleno al 15.
 
-
-def parse_selae(html, source_url):
+    Mundo Deportivo presenta las casillas 1-14 como una línea LOCAL - VISITANTE
+    seguida del número de casilla. El Pleno aparece como dos equipos separados,
+    cada uno marcado con el número 15.
+    """
     soup = BeautifulSoup(html, 'html.parser')
-    page_text = soup.get_text('\n', strip=True)
-    heading_text = ' '.join(page_text.split())
-    jornada_match = re.search(r'Jornada\s*(\d{1,3})\s*[ªº]?', heading_text, re.I)
-    jornada = int(jornada_match.group(1)) if jornada_match else None
+    page_text = soup.get_text('\n', strip=True).replace('\xa0', ' ')
+    lines = [re.sub(r'\s+', ' ', line).strip() for line in page_text.splitlines()]
+    lines = [line for line in lines if line]
+    compact = ' '.join(lines)
+    jm = re.search(r'Jornada\s*(\d{1,3})\s*[ªº]?\s*(?:20\d{2})?', compact, re.I)
+    jornada = int(jm.group(1)) if jm else None
 
-    found = extract_numbered_matches(page_text)
-    for number, item in extract_from_json_scripts(soup).items():
-        found.setdefault(number, item)
-
-    # Algunas versiones de la página etiquetan explícitamente el Pleno al 15.
-    # Solo se acepta si la pareja de equipos está realmente presente en el HTML.
-    if 15 not in found:
-        pleno_labels = soup.find_all(string=re.compile(r'Pleno\s+al\s+15', re.I))
-        for label in pleno_labels:
-            parent = label.parent
-            for node in [parent, getattr(parent, 'parent', None)]:
-                if not node:
-                    continue
-                local_text = node.get_text('\n', strip=True)
-                candidate = extract_numbered_matches(local_text)
-                if 15 in candidate:
-                    found[15] = candidate[15]
-                    break
-            if 15 in found:
+    numbered = {}
+    row_pattern = re.compile(r'^(.{2,70}?)\s+(?:-|–|—)\s+(.{2,70}?)$')
+    for i, line in enumerate(lines):
+        m = row_pattern.match(line)
+        if not m:
+            continue
+        home, away = clean_team(m.group(1)), clean_team(m.group(2))
+        if len(home) < 2 or len(away) < 2:
+            continue
+        # El número de casilla aparece en las líneas inmediatamente posteriores.
+        for j in range(i + 1, min(i + 4, len(lines))):
+            if re.fullmatch(r'\d{1,2}', lines[j]):
+                number = int(lines[j])
+                if 1 <= number <= 14 and number not in numbered:
+                    numbered[number] = {'number': number, 'home': home, 'away': away}
                 break
+
+    # El Pleno al 15 se representa con dos filas: ESPANYOL / 15 y BARCELONA / 15.
+    pleno_teams = []
+    if all(n in numbered for n in range(1, 15)):
+        last_14_index = -1
+        for i, line in enumerate(lines):
+            if not row_pattern.match(line):
+                continue
+            for j in range(i + 1, min(i + 4, len(lines))):
+                if lines[j] == '14':
+                    last_14_index = j
+                    break
+        for i in range(last_14_index + 1, len(lines)):
+            if lines[i] != '15':
+                continue
+            team = clean_team(previous_nonempty(lines, i))
+            # Descarta horas, porcentajes y encabezados numéricos.
+            if (len(team) >= 2 and not re.fullmatch(r'[\d\s:.,/%-]+', team)
+                    and normalize(team) not in {normalize(x) for x in pleno_teams}):
+                pleno_teams.append(team)
+            if len(pleno_teams) == 2:
+                break
+        if len(pleno_teams) == 2:
+            numbered[15] = {'number': 15, 'home': pleno_teams[0], 'away': pleno_teams[1]}
 
     return {
         'jornada': jornada,
-        'matches': [found[n] for n in range(1, 16) if n in found],
-        'found_numbers': sorted(found),
+        'matches': [numbered[n] for n in range(1, 16) if n in numbered],
+        'found_numbers': sorted(numbered),
         'source': source_url,
-        'sourceTitle': 'SELAE – Boleto oficial de La Quiniela',
+        'sourceTitle': 'Mundo Deportivo – Quiniela por Eduardo Losilla',
         'updated': datetime.now().astimezone().isoformat(timespec='minutes'),
         'page_title': soup.title.get_text(strip=True) if soup.title else '',
     }
 
 
-def get_official_quiniela(force=False):
-    if not force:
-        hit = cache_get('selae-official')
-        if hit:
-            return hit
+def get_official_quiniela():
+    hit = cached('mundo-deportivo-quiniela', 300)
+    if hit:
+        return hit
     try:
-        response = session.get(SELAE_URL, timeout=30)
+        response = session.get(MUNDO_DEPORTIVO_URL, timeout=30)
         response.raise_for_status()
     except requests.RequestException as exc:
-        raise RuntimeError(f'No se pudo acceder al boleto oficial de SELAE: {exc}') from exc
+        raise RuntimeError(f'No se pudo acceder a la Quiniela de Mundo Deportivo: {exc}') from exc
 
-    parsed = parse_selae(response.text, response.url)
-    numbers = parsed['found_numbers']
-    # La página indexada de SELAE muestra los 14 partidos principales. El Pleno
-    # solo se da por válido si también se encuentra explícitamente en la página.
-    if not all(number in numbers for number in range(1, 15)):
+    parsed = parse_mundo_deportivo(response.text, response.url)
+    missing = [n for n in range(1, 16) if n not in parsed['found_numbers']]
+    if missing:
         raise RuntimeError(
-            'SELAE respondió, pero no se pudieron identificar los 14 partidos. '
-            f'Números detectados: {numbers or "ninguno"}. '
-            'No se han inventado ni completado encuentros.'
-        )
-    if 15 not in numbers:
-        raise RuntimeError(
-            f'SELAE ha devuelto los 14 partidos de la jornada {parsed["jornada"] or "actual"}, '
-            'pero el Pleno al 15 no aparece en los datos accesibles de esta página. '
-            'No se puede cargar un boleto completo de 15 partidos hasta localizar ese encuentro.'
+            'Mundo Deportivo respondió, pero no se pudo extraer el boleto completo. '
+            f'Jornada detectada: {parsed["jornada"] or "no identificada"}. '
+            f'Casillas detectadas: {parsed["found_numbers"] or "ninguna"}; faltan: {missing}. '
+            'No se han inventado partidos.'
         )
     if len(parsed['matches']) != 15:
-        raise RuntimeError('La respuesta de SELAE no contiene exactamente 15 partidos distintos.')
-    return cache_set('selae-official', parsed)
+        raise RuntimeError('La página no contiene exactamente 15 casillas distintas.')
+    return save_cache('mundo-deportivo-quiniela', parsed)
+
+def normalize(text):
+    text = unicodedata.normalize('NFKD', text or '')
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r'[^a-z0-9]+', ' ', text.lower()).strip()
 
 
 def ninjas_get(endpoint, params):
     if not API_KEY:
         raise RuntimeError('Falta API_NINJAS_KEY en las variables de entorno de Render.')
-    response = session.get(NINJAS_BASE + endpoint, headers={'X-Api-Key': API_KEY}, params=params, timeout=25)
-    if response.status_code == 401:
-        raise RuntimeError('API Ninjas no acepta la clave configurada en Render.')
-    if response.status_code == 403:
-        raise RuntimeError('API Ninjas no permite esta consulta con el plan actual.')
-    response.raise_for_status()
-    data = response.json()
-    if isinstance(data, dict) and data.get('error'):
-        raise RuntimeError(str(data['error']))
-    return data if isinstance(data, list) else []
+    try:
+        response = session.get(NINJAS_BASE + endpoint, headers={'X-Api-Key': API_KEY}, params=params, timeout=25)
+        if response.status_code == 401:
+            raise RuntimeError('API Ninjas no acepta la clave configurada en Render.')
+        if response.status_code == 403:
+            raise RuntimeError('API Ninjas no permite esta consulta con el plan actual.')
+        response.raise_for_status()
+        data = response.json()
+        if isinstance(data, dict) and data.get('error'):
+            raise RuntimeError(str(data['error']))
+        return data if isinstance(data, list) else []
+    except requests.RequestException as exc:
+        raise RuntimeError(f'Error consultando API Ninjas: {exc}') from exc
 
 
 def ninjas_season(league):
     key = ('ninjas-matches', league, 2026)
-    hit = cache_get(key, 1800)
+    hit = cached(key, 1800)
     if hit is not None:
         return hit
     rows, offset = [], 0
@@ -191,12 +172,12 @@ def ninjas_season(league):
         if len(page) < 50:
             break
         offset += 50
-    return cache_set(key, rows)
+    return save_cache(key, rows)
 
 
 def ninjas_table(league):
     key = ('ninjas-table', league, 2026)
-    hit = cache_get(key, 1800)
+    hit = cached(key, 1800)
     if hit is not None:
         return hit
     rows = ninjas_get('/soccerstandings', {'league': league, 'season': 2026})
@@ -207,10 +188,10 @@ def ninjas_table(league):
         if team_id:
             by_id[team_id] = {'rank': row.get('league_rank'), 'points': row.get('points') or 0,
                               'played': row.get('games_played') or 0, 'team': team.get('name') or ''}
-    return cache_set(key, by_id)
+    return save_cache(key, by_id)
 
 
-def recent_for_team(team_id, games, limit=8):
+def team_recent(team_id, games, limit=8):
     rows = []
     for game in games:
         status = (game.get('status') or '').lower()
@@ -226,7 +207,8 @@ def recent_for_team(team_id, games, limit=8):
             scored, conceded = aws, hs
         else:
             continue
-        rows.append((scored, conceded))
+        pts = 3 if scored > conceded else 1 if scored == conceded else 0
+        rows.append((scored, conceded, pts))
     return rows[-limit:]
 
 
@@ -235,15 +217,13 @@ def poisson(k, rate):
 
 
 def estimate(home_id, away_id, games, table):
-    home_rows, away_rows = recent_for_team(home_id, games), recent_for_team(away_id, games)
-    if not home_rows or not away_rows:
-        return [33.3, 33.3, 33.4], 's/d', 's/d', False
-
+    hf, af = team_recent(home_id, games), team_recent(away_id, games)
+    if not hf or not af:
+        return [33.3, 33.3, 33.4], 's/d', 's/d'
     def means(rows):
-        return (sum(x[0] for x in rows) / len(rows), sum(x[1] for x in rows) / len(rows))
-
-    hg, hc = means(home_rows)
-    ag, ac = means(away_rows)
+        n = len(rows)
+        return sum(x[0] for x in rows) / n, sum(x[1] for x in rows) / n
+    hg, hc = means(hf); ag, ac = means(af)
     hr, ar = table.get(home_id, {}), table.get(away_id, {})
     hp = hr.get('points', 0) / max(1, hr.get('played', 1))
     ap = ar.get('points', 0) / max(1, ar.get('played', 1))
@@ -253,54 +233,52 @@ def estimate(home_id, away_id, games, table):
     probs = [0.0, 0.0, 0.0]
     for i in range(9):
         for j in range(9):
-            value = poisson(i, lh) * poisson(j, la)
-            probs[0 if i > j else 1 if i == j else 2] += value
+            v = poisson(i, lh) * poisson(j, la)
+            probs[0 if i > j else 1 if i == j else 2] += v
     total = sum(probs) or 1
-    return [round(100 * value / total, 1) for value in probs], f'{len(home_rows)} partidos', f'{len(away_rows)} partidos', True
+    return [round(100 * x / total, 1) for x in probs], f'{len(hf)} partidos', f'{len(af)} partidos'
 
 
 def enrich_with_stats(official_matches):
+    # La API Ninjas actual se usa para Primera y Segunda. Para otras competiciones
+    # conservamos el partido oficial y señalamos que no hay datos compatibles.
     leagues = {}
     for code in ('laliga', 'laliga2'):
         try:
             leagues[code] = (ninjas_season(code), ninjas_table(code))
         except Exception as exc:
             app.logger.warning('Estadísticas %s no disponibles: %s', code, exc)
-
     teams = {}
     for league, (games, table) in leagues.items():
         for game in games:
             for side in ('home_team', 'away_team'):
                 team = game.get(side) or {}
-                team_id, name = team.get('team_id'), team.get('name', '')
-                if team_id and name:
-                    teams.setdefault(normalize(name), []).append((team_id, league, games, table))
-
+                tid, name = team.get('team_id'), team.get('name', '')
+                if tid and name:
+                    teams.setdefault(normalize(name), []).append((tid, league, games, table))
     aliases = {
         'atletico madrid': 'atletico de madrid', 'at madrid': 'atletico de madrid',
         'atletico': 'atletico de madrid', 'racing santander': 'racing de santander',
         'athletic club': 'athletic bilbao', 'r valladolid': 'real valladolid',
         'real oviedo': 'oviedo', 'celta': 'celta vigo', 'betis': 'real betis',
         'alaves': 'deportivo alaves', 'r sociedad': 'real sociedad',
-        'r madrid': 'real madrid', 'rayo': 'rayo vallecano',
     }
     output = []
     for item in official_matches:
-        home_key = aliases.get(normalize(item['home']), normalize(item['home']))
-        away_key = aliases.get(normalize(item['away']), normalize(item['away']))
-        home_entry = teams.get(home_key, [None])[0]
-        away_entry = teams.get(away_key, [None])[0]
-        probs, home_form, away_form = [33.3, 33.3, 33.4], 's/d', 's/d'
-        home_rank = away_rank = 's/d'
+        hk = aliases.get(normalize(item['home']), normalize(item['home']))
+        ak = aliases.get(normalize(item['away']), normalize(item['away']))
+        he, ae = teams.get(hk, [None])[0], teams.get(ak, [None])[0]
+        p, hf, af = [33.3, 33.3, 33.4], 's/d', 's/d'
+        hrank = arank = 's/d'
         available = False
-        if home_entry and away_entry and home_entry[1] == away_entry[1]:
-            _, league, games, table = home_entry
-            probs, home_form, away_form, available = estimate(home_entry[0], away_entry[0], games, table)
-            home_rank = table.get(home_entry[0], {}).get('rank') or 's/d'
-            away_rank = table.get(away_entry[0], {}).get('rank') or 's/d'
-        output.append({**item, 'date': '', 'venue': '', 'p': probs, 'homeForm': home_form,
-                       'awayForm': away_form, 'homeRank': home_rank, 'awayRank': away_rank,
-                       'h2h': 's/d', 'statsAvailable': available})
+        if he and ae and he[1] == ae[1]:
+            _, league, games, table = he
+            p, hf, af = estimate(he[0], ae[0], games, table)
+            hrank = table.get(he[0], {}).get('rank') or 's/d'
+            arank = table.get(ae[0], {}).get('rank') or 's/d'
+            available = hf != 's/d' and af != 's/d'
+        output.append({**item, 'date': '', 'venue': '', 'p': p, 'homeForm': hf, 'awayForm': af,
+                       'homeRank': hrank, 'awayRank': arank, 'h2h': 's/d', 'statsAvailable': available})
     return output
 
 
@@ -311,24 +289,28 @@ def home():
 
 @app.route('/api/quiniela')
 def quiniela():
-    official = get_official_quiniela(force=True)
+    official = get_official_quiniela()
     matches = enrich_with_stats(official['matches'])
     return jsonify({'jornada': official['jornada'], 'matches': matches, 'source': official['source'],
-                    'sourceTitle': official['sourceTitle'], 'updated': official['updated'],
-                    'statsNote': 'Las estadísticas se muestran solo cuando API Ninjas identifica a ambos equipos.'})
+                    'sourceTitle': official.get('sourceTitle'), 'updated': official['updated'],
+                    'statsNote': 'Las estadísticas se muestran solo cuando API Ninjas identifica a ambos equipos; en los demás casos aparece s/d.'})
 
 
 @app.route('/api/source-check')
 def source_check():
-    """Diagnóstico temporal para confirmar qué puede leer Render de la página oficial."""
+    """Comprueba desde Render el acceso y la extracción de Mundo Deportivo."""
     try:
-        response = session.get(SELAE_URL, timeout=30)
+        response = session.get(MUNDO_DEPORTIVO_URL, timeout=30)
         response.raise_for_status()
-        parsed = parse_selae(response.text, response.url)
-        return jsonify({'ok': True, 'http_status': response.status_code, 'page_title': parsed['page_title'],
-                        'jornada': parsed['jornada'], 'numbers_detected': parsed['found_numbers'],
-                        'matches_detected': len(parsed['matches']), 'source': response.url,
-                        'note': 'El endpoint de diagnóstico no completa partidos ausentes.'})
+        parsed = parse_mundo_deportivo(response.text, response.url)
+        return jsonify({'ok': len(parsed['matches']) == 15,
+                        'http_status': response.status_code,
+                        'page_title': parsed['page_title'],
+                        'jornada': parsed['jornada'],
+                        'numbers_detected': parsed['found_numbers'],
+                        'matches_detected': len(parsed['matches']),
+                        'matches': parsed['matches'],
+                        'source': response.url})
     except Exception as exc:
         return jsonify({'ok': False, 'error': str(exc)}), 502
 
@@ -343,7 +325,7 @@ def standings():
                 rows.append({**row, 'league': 'Primera' if league == 'laliga' else 'Segunda'})
         except Exception as exc:
             app.logger.warning('Clasificación %s no disponible: %s', league, exc)
-    rows.sort(key=lambda row: (row['league'], row.get('rank') or 999))
+    rows.sort(key=lambda r: (r['league'], r.get('rank') or 999))
     return jsonify(rows=rows)
 
 
