@@ -14,7 +14,7 @@ from flask import Flask, jsonify, send_from_directory
 app = Flask(__name__, static_folder='.')
 API_KEY = os.getenv('API_NINJAS_KEY', '').strip()
 NINJAS_BASE = 'https://api.api-ninjas.com/v1'
-SELAE_AVISOS = 'https://www.selae.es/es/web-corporativa/comunicacion/avisos-de-interes'
+SELAE_AVISOS = 'https://www.loteriasyapuestas.es/es/avisos-de-interes'
 CACHE_SECONDS = 600
 _cache = {}
 session = requests.Session()
