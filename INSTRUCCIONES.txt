@@ -1,0 +1,34 @@
+QUINIELA ANALYTICS ONLINE — INSTRUCCIONES (Windows)
+
+IMPORTANTE
+- La API Key NO está escrita en el HTML ni incluida en este ZIP.
+- Como la clave se compartió en el chat, lo recomendable es regenerarla en API-Football antes de usarla.
+- La aplicación funciona en tu propio PC: el servidor local guarda la clave en una variable de entorno y consulta API-Football.
+- No abras index.html directamente con doble clic. Debes iniciar el servidor.
+
+1) Instala Python 3 si no lo tienes: https://www.python.org/downloads/
+   Durante la instalación marca "Add Python to PATH".
+
+2) Abre CMD en esta carpeta y ejecuta:
+   py -m pip install -r requirements.txt
+
+3) Configura la API Key solo para esta ventana de CMD:
+   set APISPORTS_KEY=PEGA_AQUI_TU_API_KEY
+
+4) Inicia el servidor:
+   py server.py
+
+5) Abre en Chrome:
+   http://127.0.0.1:5000
+
+Para cerrar, vuelve a CMD y pulsa Ctrl+C.
+La variable de entorno desaparece al cerrar esa ventana de CMD.
+
+NOTAS SOBRE DATOS Y CÁLCULOS
+- Requiere Internet y una API Key válida de API-Football.
+- La API puede limitar consultas por día y la cobertura cambia según competición y temporada.
+- El modelo de probabilidades es una estimación Poisson sencilla basada en goles recientes y puntos por partido,
+  con ventaja local. No incluye todavía xG, lesiones, sanciones ni enfrentamientos directos.
+- El optimizador actual prioriza partidos con más incertidumbre y añade dobles hasta el presupuesto.
+- El Pleno al 15 se deja para completar manualmente; su coste no se suma en este prototipo.
+- No es una garantía de acierto ni una recomendación de apostar.
