@@ -13,8 +13,10 @@ app = Flask(__name__, static_folder='.')
 API_KEY = os.getenv('API_NINJAS_KEY', '').strip()
 NINJAS_BASE = 'https://api.api-ninjas.com/v1'
 LOSILLA_PAGES = [
-    'https://www.eduardolosilla.es/quiniela/',
-    'https://www.eduardolosilla.es/quiniela/ayudas/proximas',
+    # Esta es la página del boleto sencillo que muestra el listado de partidos.
+    'https://www.eduardolosilla.es/quiniela/boletos/sencillas',
+    # Página general de boletos como alternativa.
+    'https://www.eduardolosilla.es/quiniela/boletos',
 ]
 CACHE_SECONDS = 300
 _cache = {}
@@ -117,7 +119,7 @@ def get_official_quiniela():
         except requests.RequestException as exc:
             errors.append(f'{url}: {exc}')
 
-    raise RuntimeError('No se pudo cargar automáticamente una jornada completa desde Eduardo Losilla. ' + ' | '.join(errors))
+    raise RuntimeError('No se pudo extraer una jornada completa (14 partidos + Pleno al 15) de la página del boleto de Eduardo Losilla. ' + ' | '.join(errors))
 
 
 def ninjas_get(endpoint, params):
