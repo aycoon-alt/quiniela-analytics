@@ -191,6 +191,61 @@ def ninjas_table(league):
     return save_cache(key, by_id)
 
 
+def ninjas_clubs():
+    """Directorio de clubes de API Ninjas: permite identificar la liga propia de cada equipo."""
+    key = 'ninjas-clubs-directory'
+    hit = cached(key, 6 * 3600)
+    if hit is not None:
+        return hit
+    rows = ninjas_get('/soccerclubs', {})
+    by_name = {}
+    for club in rows:
+        if not club.get('team_id'):
+            continue
+        for field in ('name', 'short_name', 'abbreviation'):
+            value = club.get(field)
+            if value:
+                by_name.setdefault(normalize(value), club)
+    return save_cache(key, by_name)
+
+
+# Equivalencias entre las abreviaturas de los boletos y los nombres de API Ninjas.
+TEAM_ALIASES = {
+    'r madrid': ['real madrid'],
+    'at madrid': ['atletico madrid', 'atletico de madrid'],
+    'at madrid cf': ['atletico madrid', 'atletico de madrid'],
+    'atletico': ['atletico madrid', 'atletico de madrid'],
+    'rayo': ['rayo vallecano'],
+    'r sociedad': ['real sociedad'],
+    'racing s': ['racing santander', 'racing de santander'],
+    'ath club': ['athletic club', 'athletic bilbao'],
+    'ath club bilbao': ['athletic club', 'athletic bilbao'],
+    'r oviedo': ['real oviedo', 'oviedo'],
+    'valladolid': ['real valladolid'],
+    'celta': ['celta vigo'],
+    'betis': ['real betis'],
+    'alaves': ['deportivo alaves', 'alaves'],
+    'espanyol': ['rcd espanyol', 'espanyol'],
+    'barcelona': ['fc barcelona', 'barcelona'],
+    'malaga': ['malaga cf', 'malaga'],
+    'deportivo': ['deportivo la coruna', 'deportivo'],
+    'castellon': ['cd castellon', 'castellon'],
+    'sabadell': ['ce sabadell', 'sabadell'],
+}
+
+
+def resolve_club(name, directory):
+    key = normalize(name)
+    candidates = TEAM_ALIASES.get(key, [key])
+    for candidate in candidates:
+        club = directory.get(normalize(candidate))
+        if club:
+            return club
+    # Algunos nombres aparecen en el boleto con una abreviatura que coincide
+    # con el short_name o abbreviation del directorio.
+    return directory.get(key)
+
+
 def team_recent(team_id, games, limit=8):
     rows = []
     for game in games:
@@ -216,69 +271,105 @@ def poisson(k, rate):
     return math.exp(-rate) * rate ** k / math.factorial(k)
 
 
-def estimate(home_id, away_id, games, table):
-    hf, af = team_recent(home_id, games), team_recent(away_id, games)
-    if not hf or not af:
-        return [33.3, 33.3, 33.4], 's/d', 's/d'
+def estimate(home_id, away_id, home_games, home_table, away_games, away_table):
+    hf = team_recent(home_id, home_games)
+    af = team_recent(away_id, away_games)
+
     def means(rows):
+        if not rows:
+            return 1.25, 1.25
         n = len(rows)
         return sum(x[0] for x in rows) / n, sum(x[1] for x in rows) / n
-    hg, hc = means(hf); ag, ac = means(af)
-    hr, ar = table.get(home_id, {}), table.get(away_id, {})
-    hp = hr.get('points', 0) / max(1, hr.get('played', 1))
-    ap = ar.get('points', 0) / max(1, ar.get('played', 1))
+
+    hg, hc = means(hf)
+    ag, ac = means(af)
+    hr = home_table.get(home_id, {})
+    ar = away_table.get(away_id, {})
+    hp = hr.get('points', 0) / max(1, hr.get('played', 1)) if hr else 0
+    ap = ar.get('points', 0) / max(1, ar.get('played', 1)) if ar else 0
     strength = hp - ap
     lh = max(.25, min(3.5, (hg + ac) / 2 + .20 + strength * .10))
     la = max(.20, min(3.3, (ag + hc) / 2 - strength * .10))
     probs = [0.0, 0.0, 0.0]
     for i in range(9):
         for j in range(9):
-            v = poisson(i, lh) * poisson(j, la)
-            probs[0 if i > j else 1 if i == j else 2] += v
+            value = poisson(i, lh) * poisson(j, la)
+            probs[0 if i > j else 1 if i == j else 2] += value
     total = sum(probs) or 1
-    return [round(100 * x / total, 1) for x in probs], f'{len(hf)} partidos', f'{len(af)} partidos'
+    return ([round(100 * x / total, 1) for x in probs],
+            f'{len(hf)} partidos' if hf else 's/d',
+            f'{len(af)} partidos' if af else 's/d')
 
 
 def enrich_with_stats(official_matches):
-    # La API Ninjas actual se usa para Primera y Segunda. Para otras competiciones
-    # conservamos el partido oficial y señalamos que no hay datos compatibles.
-    leagues = {}
-    for code in ('laliga', 'laliga2'):
-        try:
-            leagues[code] = (ninjas_season(code), ninjas_table(code))
-        except Exception as exc:
-            app.logger.warning('Estadísticas %s no disponibles: %s', code, exc)
-    teams = {}
-    for league, (games, table) in leagues.items():
-        for game in games:
-            for side in ('home_team', 'away_team'):
-                team = game.get(side) or {}
-                tid, name = team.get('team_id'), team.get('name', '')
-                if tid and name:
-                    teams.setdefault(normalize(name), []).append((tid, league, games, table))
-    aliases = {
-        'atletico madrid': 'atletico de madrid', 'at madrid': 'atletico de madrid',
-        'atletico': 'atletico de madrid', 'racing santander': 'racing de santander',
-        'athletic club': 'athletic bilbao', 'r valladolid': 'real valladolid',
-        'real oviedo': 'oviedo', 'celta': 'celta vigo', 'betis': 'real betis',
-        'alaves': 'deportivo alaves', 'r sociedad': 'real sociedad',
-    }
+    """Busca cada club en el directorio y usa los datos de su propia liga.
+
+    Esto evita consultar a todos los equipos como si pertenecieran a Primera
+    o Segunda. Si una competición no está cubierta por API Ninjas, el boleto
+    oficial se conserva y sus estadísticas quedan como s/d.
+    """
+    directory = ninjas_clubs()
+    resolved = {}
+    league_data = {}
+    diagnostics = []
+
+    # Resolver los 30 equipos y cargar solo las competiciones que realmente aparecen.
+    for match in official_matches:
+        for side in ('home', 'away'):
+            name = match[side]
+            key = normalize(name)
+            if key in resolved:
+                continue
+            club = resolve_club(name, directory)
+            if not club:
+                resolved[key] = None
+                diagnostics.append({'team': name, 'resolved': False, 'reason': 'No figura en el directorio de API Ninjas'})
+                continue
+            league = club.get('league')
+            if not league:
+                resolved[key] = {'club': club, 'league': None, 'games': [], 'table': {}}
+                diagnostics.append({'team': name, 'resolved': True, 'apiName': club.get('name'), 'league': None,
+                                    'reason': 'API Ninjas no asigna una liga doméstica compatible'})
+                continue
+            if league not in league_data:
+                try:
+                    league_data[league] = (ninjas_season(league), ninjas_table(league))
+                except Exception as exc:
+                    app.logger.warning('Estadísticas %s no disponibles: %s', league, exc)
+                    league_data[league] = ([], {})
+            games, table = league_data[league]
+            resolved[key] = {'club': club, 'league': league, 'games': games, 'table': table}
+            diagnostics.append({'team': name, 'resolved': True, 'apiName': club.get('name'), 'league': league,
+                                'reason': 'Estadísticas de competición disponibles' if games else 'Sin calendario de temporada disponible'})
+
     output = []
     for item in official_matches:
-        hk = aliases.get(normalize(item['home']), normalize(item['home']))
-        ak = aliases.get(normalize(item['away']), normalize(item['away']))
-        he, ae = teams.get(hk, [None])[0], teams.get(ak, [None])[0]
-        p, hf, af = [33.3, 33.3, 33.4], 's/d', 's/d'
+        home = resolved.get(normalize(item['home']))
+        away = resolved.get(normalize(item['away']))
+        p = [33.3, 33.3, 33.4]
+        hf = af = 's/d'
         hrank = arank = 's/d'
         available = False
-        if he and ae and he[1] == ae[1]:
-            _, league, games, table = he
-            p, hf, af = estimate(he[0], ae[0], games, table)
-            hrank = table.get(he[0], {}).get('rank') or 's/d'
-            arank = table.get(ae[0], {}).get('rank') or 's/d'
+        partial = False
+
+        if home and away:
+            hc, ac = home['club'], away['club']
+            p, hf, af = estimate(
+                hc.get('team_id'), ac.get('team_id'),
+                home.get('games') or [], home.get('table') or {},
+                away.get('games') or [], away.get('table') or {}
+            )
+            hrank = (home.get('table') or {}).get(hc.get('team_id'), {}).get('rank') or 's/d'
+            arank = (away.get('table') or {}).get(ac.get('team_id'), {}).get('rank') or 's/d'
             available = hf != 's/d' and af != 's/d'
+            partial = (hf != 's/d') != (af != 's/d')
+
+        note = 'Estadísticas disponibles' if available else ('Estadísticas parciales' if partial else 'Sin datos estadísticos compatibles')
         output.append({**item, 'date': '', 'venue': '', 'p': p, 'homeForm': hf, 'awayForm': af,
-                       'homeRank': hrank, 'awayRank': arank, 'h2h': 's/d', 'statsAvailable': available})
+                       'homeRank': hrank, 'awayRank': arank, 'h2h': 's/d',
+                       'statsAvailable': available, 'statsPartial': partial, 'statsNote': note})
+
+    app.config['LAST_STATS_DIAGNOSTICS'] = diagnostics
     return output
 
 
@@ -311,6 +402,17 @@ def source_check():
                         'matches_detected': len(parsed['matches']),
                         'matches': parsed['matches'],
                         'source': response.url})
+    except Exception as exc:
+        return jsonify({'ok': False, 'error': str(exc)}), 502
+
+
+@app.route('/api/stats-check')
+def stats_check():
+    """Muestra por qué cada equipo tiene o no tiene estadísticas."""
+    try:
+        official = get_official_quiniela()
+        enrich_with_stats(official['matches'])
+        return jsonify({'ok': True, 'teams': app.config.get('LAST_STATS_DIAGNOSTICS', [])})
     except Exception as exc:
         return jsonify({'ok': False, 'error': str(exc)}), 502
 
